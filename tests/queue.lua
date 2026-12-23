@@ -13,6 +13,8 @@ jarvis = {
   norm = tostring,
   audio = {play = function() return {} end, stop = function() end},
 }
+state.accounts = {{id="a", token="fixture", label="", aliases={}, voiceprint_id=""}}
+state.default_account_id = "a"
 local function tracks(first, last)
   local list = {}
   for i = first, last do list[#list+1] = { ID=tostring(i), Title="Track "..i, Author="Band" } end
