@@ -19,7 +19,8 @@ jobs:
       - name: Pack
         run: |
           mkdir dist
-          zip -q -X dist/jarvis-plugin.zip plugin.json main.lua
+          zip -q -X dist/jarvis-plugin.zip plugin.json main.lua skills/*/SKILL.md
+          unzip -p dist/jarvis-plugin.zip skills/yandex-music/SKILL.md | cmp - skills/yandex-music/SKILL.md
           (cd dist && sha256sum jarvis-plugin.zip > SHA256SUMS)
       - name: Publish
         if: startsWith(github.ref, 'refs/tags/')
