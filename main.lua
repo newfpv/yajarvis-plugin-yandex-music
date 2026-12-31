@@ -1414,11 +1414,21 @@ local function iso_now()
     math.floor(rem / 3600), math.floor(rem % 3600 / 60), rem % 60, ms % 1000)
 end
 
-local function wave_seeds()
-  local seeds = { WAVE_STATION }
-  if cfg.wave_diversity ~= "default" then seeds[#seeds + 1] = "settingDiversity:" .. cfg.wave_diversity end
-  if cfg.wave_mood ~= "all" then seeds[#seeds + 1] = "settingMoodEnergy:" .. cfg.wave_mood end
-  if cfg.wave_language ~= "any" then seeds[#seeds + 1] = "settingLanguage:" .. cfg.wave_language end
+local function wave_option(value, default, allowed)
+  if value == nil then return default end
+  for _,v in ipairs(allowed) do if v == value then return v end end
+  error("Неизвестная настройка волны")
+end
+
+local function wave_seeds(options)
+  local opt = options or {}
+  local seeds = { opt.station or WAVE_STATION }
+  local variety = wave_option(opt.diversity,cfg.wave_diversity,{"default","discover","popular","favorite"})
+  local mood = wave_option(opt.mood,cfg.wave_mood,{"all","active","calm","fun","sad"})
+  local lang = wave_option(opt.language,cfg.wave_language,{"any","russian","not-russian"})
+  if variety ~= "default" then seeds[#seeds+1] = "settingDiversity:" .. variety end
+  if mood ~= "all" then seeds[#seeds+1] = "settingMoodEnergy:" .. mood end
+  if lang ~= "any" then seeds[#seeds+1] = "settingLanguage:" .. lang end
   return seeds
 end
 
@@ -1466,10 +1476,9 @@ local function api_wave_feedback(batch_id, ev_type, track_id, total_played_s)
 end
 
 -- Начать волну: новая сессия, при ошибке — старая станция.
-local function api_wave_start()
-  state.wave_played = {}
+local function api_wave_start(options)
   local ok, r = pcall(api_request, "POST", "/rotor/session/new", jarvis.json.encode({
-    seeds = wave_seeds(),
+    seeds = wave_seeds(options),
     includeTracksInResponse = true,
     includeWaveModel = false,
     interactive = true,
@@ -1477,6 +1486,8 @@ local function api_wave_start()
   if ok and type(r) == "table" and trim(r.radioSessionId) ~= "" then
     local tracks = parse_tracks_array(r.sequence)
     if #tracks > 0 then
+      state.wave_played = {}
+      state.wave_custom = options ~= nil
       state.wave_session = trim(r.radioSessionId)
       local bid = trim(r.batchId)
       api_wave_feedback(bid, "radioStarted", nil, nil)
@@ -1484,6 +1495,10 @@ local function api_wave_start()
       return bid, tracks
     end
   end
+  -- Персональная волна вместо запроса по исполнителю меняла бы смысл команды.
+  if options then error("Сервис не подтвердил выбранные параметры волны") end
+  state.wave_custom = false
+  state.wave_played = {}
   jarvis.log("Яндекс Музыка: сессия волны недоступна (" .. (ok and "пустой ответ" or tostring(r)) .. "), старый API станции")
   state.wave_session = ""
   apply_station_settings()
@@ -1510,6 +1525,7 @@ local function api_wave_tracks(last_track_id)
       local tracks = parse_tracks_array(r.sequence)
       if #tracks > 0 then return trim(r.batchId), tracks end
     end
+    if state.wave_custom then error("Подборка не вернула продолжение") end
     jarvis.log("Яндекс Музыка: сессия волны не отдала треки, перехожу на станцию")
     state.wave_session = ""
   end
@@ -1974,11 +1990,68 @@ local function stop_audio_only()
   state.audio_gen = state.audio_gen + 1
 end
 
+-- Кэшируются названия, никогда не подписанные адреса. Slug сайта и radioId
+-- не всегда совпадают, поэтому перед запуском сверяем карточку Музыки.
+local function channel_key(s)
+  return norm(s):gsub("ё","е"):gsub("эф эм","fm"):gsub("фм","fm"):gsub("[%s%p]","")
+end
+local stations = {}
+local function register_station(name,slug)
+  local id=slug:gsub("-","_")
+  stations[channel_key(name)]={id=id,title=name}
+end
+local refresh_at=0
+local function radio_find(q,refresh)
+  if not next(stations) then
+    register_station("русское радио","rusradio")
+    register_station("новое радио","new-radio")
+    register_station("love radio","love-radio")
+  end
+  local k=channel_key(q)
+  if k=="" then return nil,{} end
+  if refresh and not stations[k] and jarvis.now and jarvis.now()>=refresh_at then
+    refresh_at=jarvis.now()+600000
+    for _,path in ipairs({"/","/all-stations"}) do
+      local ok,res=pcall(jarvis.fetch,"https://radio.yandex.ru"..path,{timeout_ms=3000})
+      if ok and res and res.ok then
+        for slug,name in res.body:gmatch('"slug":"([a-z0-9%-]+)","name":"([^"]+)","cardInfo"') do
+          if #name<=140 and #slug<=70 then register_station(name,slug) end
+        end
+      end
+    end
+  end
+  local matches={}
+  for key,t in pairs(stations) do
+    if key:find(k,1,true) then matches[#matches+1]=t.title end
+  end
+  table.sort(matches)
+  while #matches>10 do table.remove(matches) end
+  return stations[k],matches
+end
+local function live_start(id,name)
+  local station=radio_find(name,false)
+  assert(station and station.id==id and id:match("^[a-z0-9_]+$"),"Неизвестная станция")
+  local resp=jarvis.fetch(API_BASE.."/radio-stream/"..id,{timeout_ms=4500})
+  assert(resp.ok,"Нет данных об эфире")
+  local r=jarvis.json.decode(resp.body).result
+  assert(r and r.active and r.available and r.radioId==id and channel_key(r.title)==channel_key(name),"Эфир недоступен")
+  assert(type(r.streamUrl)=="string" and r.streamUrl:match("^https://"),"Нет адреса эфира")
+  local gen=jarvis.audio.play(r.streamUrl,{start_sec=0,duration=0}).generation
+  local t=empty_track()
+  t.ID,t.Title,t.Author,t.live_id="live:"..id,r.title,"Радио",id
+  state.track,state.phase,state.audio_gen=t,"buffering",gen
+  state.pos,state.dur,state.error=0,0,""
+  state.wave_mode,state.is_repeat,state.repeat_all=false,false,false
+  state.queue,state.related,state.played={},{},{}
+  return {Title=t.Title,ID=t.ID,live_generation=gen}
+end
+
 local function start_track(track, start_sec)
+  if track.live_id then return live_start(track.live_id,track.Title) end
   start_sec = tonumber(start_sec) or 0
   if start_sec < 0 then start_sec = 0 end
   if is_active() and state.track.ID ~= "" and state.track.ID ~= track.ID then
-    push_prev(state.track)
+    if not state.track.live_id then push_prev(state.track) end
   end
   state.track = track
   state.pos = start_sec
@@ -2182,8 +2255,40 @@ local function is_liked_query(q)
   return LIKED_QUERY_SET[n] == true
 end
 
-local function start_wave()
-  local bid, tracks = api_wave_start()
+-- Источник для рекомендаций ищем в каталоге, без словаря жанров в коде.
+local function resolve_seed(options, q)
+  if options.seed == "genre" then
+    local rows = api_request("GET", "/rotor/stations/list?language=ru")
+    local name, found = norm(q), nil
+    for _, item in ipairs(rows) do
+      local station = item.station or item
+      local id = station.id or {}
+      if id.type == "genre" and (norm(station.name) == name or norm(id.tag) == name) then
+        if found and found ~= id.tag then error("Уточните жанр") end
+        found = id.tag
+      end
+    end
+    if not found then error("Жанр не найден в каталоге волн") end
+    return "genre:" .. found
+  elseif options.seed == "artist" then
+    local artist = api_search_artist(q)
+    if not artist then error("Уточните исполнителя") end
+    return "artist:" .. artist.ID
+  elseif options.seed == "track" then
+    local t = api_search(q, 1)[1]
+    if not t then error("Трек не найден") end
+    return "track:" .. t.ID
+  elseif options.seed and options.seed ~= "personal" then
+    error("Неизвестный тип волны")
+  end
+  return WAVE_STATION
+end
+
+local function start_wave(options, q)
+  if options then
+    options.station = resolve_seed(options,q)
+  end
+  local bid, tracks = api_wave_start(options)
   state.is_repeat = false
   state.repeat_all = false
   local list_copy = filter_unblocked(tracks)
@@ -2412,6 +2517,14 @@ local function on_tick()
   if type(ast) ~= "table" or tonumber(ast.generation) ~= state.audio_gen then
     return
   end
+  if state.track.live_id then
+    if ast.ended then
+      state.phase="idle"
+      state.error="Эфир прерван"
+      state.track=empty_track()
+    elseif ast.playing then state.phase="playing" end
+    return
+  end
   if ast.playing then
     state.phase = "playing"
     state.pos = tonumber(ast.pos) or state.pos
@@ -2583,6 +2696,7 @@ function init()
   load_blocked()
   apply_settings(jarvis.settings)
   load_history()
+  jarvis.log("ym_agent: account_configured=" .. tostring(current_playback_account() ~= nil))
   jarvis.timers.every(500, on_tick)
 end
 
@@ -2640,7 +2754,21 @@ function music(req)
   local op = trim(req.op)
   local args = type(req.args) == "table" and req.args or {}
 
-  if op == "state" then
+  if op=="radio_resolve" then
+    local t=radio_find(args.query,false)
+    return {value={station_id=t and t.id}}
+  elseif op=="radio_status" then
+    local v=jarvis.audio.state()
+    local status="changed"
+    if v.generation==args.generation then
+      status=v.ended and "failed" or v.playing and "playing" or "loading"
+    end
+    return {value={status=status}}
+  elseif op=="play" and type(args.station_id)=="string" then
+    return ok_reply(live_start(args.station_id,args.query))
+  elseif state.track.live_id and (op=="seek" or op=="prev" or op=="related" or op=="next") then
+    error("Для эфира выберите другую радиостанцию")
+  elseif op == "state" then
     return ok_reply(remote_state())
   elseif op == "snapshot" then
     return ok_reply(build_snapshot())
@@ -2812,8 +2940,8 @@ function music(req)
   elseif op == "play" then
     local acc, q = resolve_playback_account(args, trim(args.query))
     activate_playback_account(acc)
-    if is_wave_query(q) then
-      local tr = start_wave()
+    if type(args.selection) == "table" or is_wave_query(q) then
+      local tr = start_wave(args.selection, q)
       local res = {
         ID = tr.ID,
         Title = tr.Title,
@@ -3349,6 +3477,144 @@ function command(text, ctx)
   return nil
 end
 
+-- Инструменты возвращают только музыкальные метаданные. Нельзя отдавать
+-- модели снимок панели целиком (аккаунты, ссылки и внутренние ошибки).
+local function make_tools()
+  local tools = {}
+  local str, num = {type="string"}, {type="integer",minimum=1}
+  local function enum(...) return {type="string",enum={...}} end
+  local function add(name, desc, props, required, run)
+    tools[#tools+1] = {name=name,description=desc,
+      parameters={type="object",properties=props,required=required,additionalProperties=false},
+      handler=function(a,ctx)
+        if not current_playback_account() then return "Подключите Яндекс Музыку в панели." end
+        local ok,result = pcall(function()
+          local acc = resolve_playback_account({speaker=ctx and ctx.speaker},"")
+          if current_playback_account().id ~= acc.id then return "Сначала выберите нужный аккаунт воспроизведения." end
+          return run(a,acc)
+        end)
+        if ok then return result end
+        return "Результат не подтверждён. Обнови данные. Не повторяй изменение автоматически."
+      end}
+  end
+  local function item(t)
+    return {id=t.ID,title=t.Title or t.Name,artist=t.Author,album_id=t.AlbumID,kind=t.kind}
+  end
+  local function list(rows)
+    local items = {}
+    for i=1,math.min(12,#rows) do items[i]=item(rows[i]) end
+    return {items=arr(items)}
+  end
+  local function digits(v)
+    local s = trim(v)
+    assert(s:match("^%d+$") and #s<=20)
+    return s
+  end
+  add("ym_player","Плеер плагина Яндекс Музыки, очередь с позиции 1 или недавние треки на колонке. Включая прямой эфир плагина.",
+    {view=enum("current","queue","history")},{"view"},function(a)
+      if a.view=="queue" then return list(build_snapshot().next) end
+      if a.view=="history" then
+        if #state.accounts>1 then return "История общая для нескольких аккаунтов и скрыта." end
+        return list(state.history)
+      end
+      if not is_active() then return "Плеер плагина не активен." end
+      return {phase=state.phase,track=item(state.track),position=state.pos,duration=state.dur}
+    end)
+  add("ym_search","Поиск без запуска. Для artist укажи точное имя исполнителя, для similar — ID трека.",
+    {kind=enum("track","album","playlist","artist","similar"),query=str},{"kind","query"},function(a)
+      if a.kind=="similar" then return list(api_similar(digits(a.query))) end
+      if a.kind=="artist" then
+        local artist=api_search_artist(a.query)
+        if not artist then return "Уточни исполнителя." end
+        return list(api_artist_tracks(artist.ID))
+      end
+      return list(api_search(a.query,12,a.kind))
+    end)
+  local function playlists(acc)
+    return "/users/"..digits(account_status(acc).uid).."/playlists/"
+  end
+  add("ym_library","Любимые треки, альбомы, артисты, чарт, свои плейлисты или состав плейлиста по playlist (kind).",
+    {view=enum("tracks","albums","artists","chart","playlists","contents"),playlist=str},{"view"},function(a,acc)
+      if a.view=="tracks" then return list(api_liked_tracks(false).tracks) end
+      if a.view=="albums" then return list(api_liked_albums()) end
+      if a.view=="artists" then return list(api_liked_artists()) end
+      if a.view=="chart" then return list(api_chart_tracks()) end
+      if a.view=="contents" then
+        local p=api_request("GET",playlists(acc)..digits(a.playlist))
+        local items={}
+        for i,t in ipairs(p.tracks or {}) do
+          if i>30 then break end
+          items[i]={position=i,id=tostring(t.id),title=t.track and t.track.title}
+        end
+        return {items=arr(items),revision=p.revision}
+      end
+      local items={}
+      for i,p in ipairs(api_request("GET",playlists(acc).."list")) do
+        if i>30 then break end
+        items[i]={playlist=tostring(p.kind),title=p.title,count=p.trackCount}
+      end
+      return {items=arr(items)}
+    end)
+  add("ym_queue","Изменить очередь плагина по просьбе пользователя. Из ym_player нужны позиция с 1 и id. Для переноса нужны также to и target (ID на позиции назначения).",
+    {action=enum("remove","move"),position=num,id=str,to=num,target=str},{"action","position","id"},function(a)
+      assert(a.action=="move" or a.action=="remove")
+      local args={index=a.position-1,expected=digits(a.id)}
+      if a.action=="move" then args.to=a.to-1;args.target=digits(a.target) end
+      music({op="queue_"..a.action,args=args})
+      return "Очередь обновлена."
+    end)
+  add("ym_preferences","Только по явной просьбе. Лайк или снятие лайка трека, исключить текущий трек/исполнителя либо вернуть по имени. id текущего трека из ym_player.",
+    {action=enum("like","unlike","exclude","restore"),kind=enum("track","artist"),id=str,name=str},{"action","kind"},function(a,acc)
+      if a.action=="restore" then
+        assert(trim(a.name)~="")
+        music({op="allow_recommend",args={kind=a.kind,name=a.name,account=acc.id}})
+      else
+        assert(is_active() and digits(a.id)==state.track.ID)
+        if a.action=="exclude" then
+          music({op="dont_recommend",args={kind=a.kind,id=a.id,account=acc.id}})
+        else
+          assert(a.kind=="track" and (a.action=="like" or a.action=="unlike"))
+          music({op="like",args={id=a.id,liked=a.action=="like"}})
+        end
+      end
+      return "Предпочтения обновлены."
+    end)
+  add("ym_playlist_edit","Только по прямой просьбе. Создать приватный плейлист по title. Для изменения своего списка возьми playlist и revision из ym_library. Добавить трек по id и album_id или убрать по id и position с 1.",
+    {action=enum("create","append","remove"),title=str,playlist=str,revision=num,id=str,album_id=str,position=num},{"action"},function(a,acc)
+      local base=playlists(acc)
+      local headers={["Content-Type"]="application/x-www-form-urlencoded"}
+      if a.action=="create" then
+        local title=trim(a.title)
+        assert(#title>0 and #title<=200)
+        local p=api_request("POST",base.."create","visibility=private&title="..jarvis.urlencode(title),headers)
+        return {playlist=digits(p.kind),title=p.title}
+      end
+      local kind=digits(a.playlist)
+      local p=api_request("GET",base..kind)
+      assert(digits(p.uid or (p.owner and p.owner.uid))==digits(account_status(acc).uid))
+      assert(digits(p.kind)==kind and tonumber(p.revision)==a.revision and a.revision)
+      local id=digits(a.id)
+      local diff
+      if a.action=="append" then
+        diff={op="insert",at=assert(tonumber(p.trackCount)),tracks={{id=id,albumId=digits(a.album_id)}}}
+      else
+        assert(a.action=="remove" and digits(p.tracks[a.position].id)==id)
+        diff={op="delete",from=a.position-1,to=a.position}
+      end
+      local body="kind="..kind.."&revision="..digits(a.revision).."&diff="..jarvis.urlencode(jarvis.json.encode({diff}))
+      local updated=api_request("POST",base..kind.."/change",body,headers)
+      assert(digits(updated.kind)==kind and tonumber(updated.revision)>a.revision)
+      return "Плейлист обновлён."
+    end)
+  tools[#tools+1]={name="ym_radio_search",description="Поиск по части названия эфирной станции. Для запуска передай точное найденное название в music_radio.",
+    parameters={type="object",properties={query=str},required={"query"}},
+    handler=function(a)
+      local exact,names=radio_find(a.query,true)
+      return {exact=exact and exact.title,stations=arr(names)}
+    end}
+  return tools
+end
+
 function panel_action(req)
   req = type(req) == "table" and req or {}
   local action = trim(req.action)
@@ -3379,6 +3645,7 @@ end
 
 return {
   init = init,
+  tools = make_tools(),
   configure = configure,
   stop = stop,
   music = music,

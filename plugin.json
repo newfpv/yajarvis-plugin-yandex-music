@@ -1,8 +1,8 @@
 {
   "id": "yandex-music",
   "name": "Яндекс Музыка",
-  "version": "1.1.7",
-  "description": "Поиск треков, «Моя волна» как в приложении, весь раздел «Мне нравится» и плейлисты Яндекс Музыки напрямую без Алисы.",
+  "version": "1.2.0-local.2",
+  "description": "Поиск, подборки, очередь, история и плейлисты Яндекс Музыки. Эфирное радио на совместимом ядре с HLS.",
   "kind": "lua",
   "main": "main.lua",
   "api": 1,
@@ -15,12 +15,14 @@
     "network",
     "storage",
     "timers",
-    "commands"
+    "commands",
+    "tools"
   ],
   "network_allow": [
     "api.music.yandex.net",
     "*.yandex.net",
-    "*.yandex.ru"
+    "*.yandex.ru",
+    "*.emgsound.ru"
   ],
   "author": "YaJarvis",
   "min_core": "0.11.3",
