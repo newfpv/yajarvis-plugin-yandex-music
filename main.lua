@@ -2285,22 +2285,81 @@ local function parse_playlist_id(raw_id)
   return nil, nil
 end
 
--- «Новогодние песни», «хиты 90-х», «музыка для тренировки» — это подборка, а не трек.
--- Одиночные «песню», «трек», «альбом» остаются поиском трека/альбома.
-local COLLECTION_WORDS = {
-  ["песни"] = true, ["треки"] = true, ["хиты"] = true, ["мелодии"] = true,
-  ["композиции"] = true, ["саундтреки"] = true, ["подборка"] = true, ["подборку"] = true,
-  ["сборник"] = true, ["сборники"] = true, ["микс"] = true, ["новинки"] = true,
-  ["плейлист"] = true, ["плейлисты"] = true, ["музыка"] = true, ["музыку"] = true,
-}
+-- «Новогодние песни», «любовные песни», «музыка для сна», «хиты 90-х», «песни из фильмов»,
+-- «джаз», «детские» — это подборка, а не один трек. Одиночные «песню», «трек», «композицию»
+-- и альбомы остаются поиском трека/альбома.
 local SINGLE_TRACK_WORDS = {
-  ["песню"] = true, ["песня"] = true, ["трек"] = true, ["композицию"] = true, ["композиция"] = true,
-  ["исполнителя"] = true, ["исполнитель"] = true, ["группы"] = true, ["группу"] = true, ["группа"] = true,
+  ["песню"] = true, ["песня"] = true, ["песне"] = true, ["песней"] = true,
+  ["трек"] = true, ["трека"] = true, ["треке"] = true,
+  ["композицию"] = true, ["композиция"] = true,
+}
+local COLLECTION_WORDS = {
+  ["песни"] = true, ["песен"] = true, ["песням"] = true, ["песнями"] = true, ["песнях"] = true,
+  ["треки"] = true, ["треков"] = true, ["трекам"] = true, ["треками"] = true, ["треках"] = true,
+  ["хиты"] = true, ["хитов"] = true, ["хитам"] = true, ["хитами"] = true, ["хитах"] = true,
+  ["мелодии"] = true, ["мелодий"] = true, ["мелодиям"] = true, ["мелодиями"] = true,
+  ["композиции"] = true, ["композиций"] = true, ["композициям"] = true, ["композициями"] = true,
+  ["саундтреки"] = true, ["саундтреков"] = true, ["саундтрекам"] = true, ["саундтреками"] = true,
+  ["подборка"] = true, ["подборку"] = true, ["подборки"] = true, ["подборок"] = true,
+  ["подборке"] = true, ["подборкам"] = true,
+  ["сборник"] = true, ["сборника"] = true, ["сборники"] = true, ["сборников"] = true,
+  ["плейлист"] = true, ["плейлиста"] = true, ["плейлисты"] = true, ["плейлистов"] = true,
+  ["микс"] = true, ["микса"] = true, ["миксы"] = true, ["миксов"] = true,
+  ["новинки"] = true, ["новинок"] = true, ["новинками"] = true,
+  ["музыка"] = true, ["музыку"] = true, ["музыки"] = true, ["музыкой"] = true, ["музыке"] = true,
+  ["songs"] = true, ["tracks"] = true, ["hits"] = true, ["music"] = true,
+  ["playlist"] = true, ["playlists"] = true, ["mix"] = true, ["collection"] = true,
+}
+local TOPIC_FILLER_WORDS = {
+  ["включи"] = true, ["поставь"] = true, ["запусти"] = true, ["сыграй"] = true,
+  ["мне"] = true, ["пожалуйста"] = true, ["вперемешку"] = true, ["перемешай"] = true,
+}
+-- Темы, жанры и настроения: запрос без «песни/музыка» тоже просит подборку.
+local THEME_STEMS = {
+  "рок", "джаз", "блюз", "шансон", "классик", "рэп", "реп", "хип-хоп", "электрон",
+  "танцевальн", "клубн", "фолк", "инди", "метал", "панк", "регги", "соул", "фанк",
+  "диско", "ретро", "эстрад", "бард", "авторск", "инструментальн", "оркестр", "колыбельн",
+  "лаунж", "чилл", "lofi", "lo-fi", "ambient", "house", "techno", "trance", "rock", "pop",
+  "jazz", "blues", "rap", "hip-hop", "metal", "punk", "indie", "disco", "funk", "soul",
+  "reggae", "country", "folk", "новогодн", "рождественск", "зимн", "весенн", "летн", "осенн",
+  "любовн", "романтическ", "веселы", "грустн", "спокойн", "бодр", "лирическ", "медленн",
+  "быстр", "популярн", "лучш", "зарубежн", "русск", "советск", "отечественн", "кавказск",
+  "военн", "патриотическ", "спортивн", "школьн", "выпускн", "свадебн", "праздничн",
+  "корпоративн", "народн", "душевн", "детск",
 }
 
+local function word_is_theme(w)
+  for _, stem in ipairs(THEME_STEMS) do
+    if (#stem <= 3 and w == stem) or (#stem > 3 and w:sub(1, #stem) == stem) then return true end
+  end
+  return false
+end
+
+local function theme_query(n, words)
+  if n:find(" для ", 1, true) or n:find(" о ", 1, true) or n:find(" про ", 1, true)
+    or n:find(" из ", 1, true) or n:find(" под ", 1, true) or n:find(" настроен", 1, true)
+    or n:find(" нового года ", 1, true) or n:find(" новый год ", 1, true)
+    or n:find("%d%d%-х") or n:find("%d%d%-е") or n:find("%d%d%d%d%-х")
+    or n:find("нулев", 1, true) or n:find("восьмидесят", 1, true) or n:find("девяност", 1, true)
+    or n:find("семидесят", 1, true) or n:find("шестидесят", 1, true) or n:find("двухтысячн", 1, true) then
+    return true
+  end
+  -- «джаз», «новогодние», «русский рок» — подборка, только если в запросе нет других слов:
+  -- «новогодние игрушки» или «летний дождь» остаются поиском песни.
+  local saw_theme = false
+  for _, w in ipairs(words) do
+    if word_is_theme(w) then
+      saw_theme = true
+    elseif not COLLECTION_WORDS[w] and not TOPIC_FILLER_WORDS[w] then
+      return false
+    end
+  end
+  return saw_theme
+end
+
 local function collection_query(q)
-  local n = norm(q)
-  if n == "" then return false end
+  local n = " " .. norm(q):gsub("%s+", " ") .. " "
+  if n:match("^%s*$") then return false end
   local words = {}
   for w in n:gmatch("%S+") do words[#words + 1] = w end
   local collection = false
@@ -2308,10 +2367,10 @@ local function collection_query(q)
     if SINGLE_TRACK_WORDS[w] then return false end
     if COLLECTION_WORDS[w] then collection = true end
   end
-  if not collection then return false end
   -- Само по себе «включи музыку» — не подборка (ядро превращает это в волну/лайки).
   if #words == 1 and (words[1] == "музыка" or words[1] == "музыку") then return false end
-  return true
+  if collection then return true end
+  return theme_query(n, words)
 end
 
 -- Убрать из запроса слова «песни/треки/хиты/подборка/музыка», чтобы поискать подборку по теме.
@@ -2319,12 +2378,28 @@ local function collection_topic(q)
   local n = norm(q)
   local out = {}
   for w in n:gmatch("%S+") do
-    if not COLLECTION_WORDS[w] and w ~= "включи" and w ~= "поставь" and w ~= "запусти"
-      and w ~= "сыграй" and w ~= "мне" and w ~= "пожалуйста" then
-      out[#out + 1] = w
-    end
+    if not COLLECTION_WORDS[w] and not TOPIC_FILLER_WORDS[w] then out[#out + 1] = w end
   end
   return table.concat(out, " ")
+end
+
+-- Насколько название плейлиста похоже на запрос (чтобы выбрать подборку, а не случайную).
+local function playlist_title_score(title, q)
+  local nt, nq = norm(title), norm(q)
+  if nt == "" or nq == "" then return 0 end
+  if nt == nq then return 100 end
+  if nt:find(nq, 1, true) or nq:find(nt, 1, true) then return 80 end
+  local hits = 0
+  for w in nq:gmatch("%S+") do
+    if #w >= 3 and not COLLECTION_WORDS[w] and not TOPIC_FILLER_WORDS[w] then
+      if nt:find(w, 1, true) then
+        hits = hits + 1
+      elseif #w >= 4 and nt:find(w:sub(1, 4), 1, true) then
+        hits = hits + 0.5
+      end
+    end
+  end
+  return hits
 end
 
 local function play_search_playlist(q, shuffle, queue_only)
@@ -2333,7 +2408,13 @@ local function play_search_playlist(q, shuffle, queue_only)
   if topic ~= "" and norm(topic) ~= norm(q) then queries[#queries + 1] = topic end
   for _, query in ipairs(queries) do
     local pls = api_search(query, 8, "playlist")
+    local ordered = {}
     for _, pl in ipairs(pls) do
+      ordered[#ordered + 1] = { pl = pl, score = playlist_title_score(pl.Title, q) }
+    end
+    table.sort(ordered, function(a, b) return a.score > b.score end)
+    for _, cand in ipairs(ordered) do
+      local pl = cand.pl
       local owner, kind = parse_playlist_id(pl.ID)
       if owner and kind then
         local tracks = api_playlist_tracks(owner, kind)
