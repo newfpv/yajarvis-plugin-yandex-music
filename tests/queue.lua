@@ -86,6 +86,32 @@ for i = 12,61 do
 end
 advance_next(false)
 assert(state.track.ID=="10" and #state.queue==50)
+-- Даже при выпадении исходного порядка не оставляем ту же песню следующей.
+jarvis.random=function(_,hi) return hi end
+state.playlist=false
+state.wave_mode=true
+state.queue=tracks(1,3)
+state.related=tracks(5,7)
+state.pos=17
+local current,gen=state.track,state.audio_gen
+assert(call("queue_shuffle"):find("Перемешал"))
+assert(state.track==current and state.audio_gen==gen and state.pos==17)
+assert(state.queue[1].ID=="2" and state.related[1].ID=="6")
+assert(#state.queue==3 and #state.related==3)
+local agent={}
+for _,t in ipairs(make_tools()) do agent[t.name]=t.handler end
+assert(agent.ym_queue({action="shuffle"}):find("Перемешал"))
+state.related={}
+state.queue=tracks(1,1)
+assert(call("queue_shuffle"):find("два разных"))
+state.queue={}
+assert(call("queue_shuffle"):find("активен. Очередь"))
+local q=agent.ym_player({view="queue"})
+assert(q.current.id==current.ID and #q.items==0)
+state.phase="paused"
+assert(call("queue_shuffle"):find("на паузе"))
+state.track.live_id="test"
+assert(call("queue_shuffle"):find("прямой эфир"))
 print("Yandex Music queue tests passed")
 ]=]
 assert(load(code:sub(1,start)..test, "@main.lua"))()

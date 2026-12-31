@@ -2749,12 +2749,49 @@ local function skip_excluded()
   halt(false)
 end
 
+-- Текущий трек не входит в очередь. Не вызываем start_track и не меняем
+-- позицию, историю и аккаунт. Явная очередь сохраняет приоритет над волной.
+local function shuffle_upcoming()
+  if state.track.live_id then return "Сейчас идёт прямой эфир. У него нет очереди треков." end
+  if not is_active() then return "Плеер Яндекс Музыки не активен." end
+  local status=state.phase=="paused" and "Плеер на паузе." or "Плеер активен."
+  local changed=0
+  local function mix(list)
+    if #list<2 then return end
+    local first=list[1].ID
+    shuffle_list(list)
+    -- В том числе для очереди из двух песен следующий трек должен смениться.
+    if list[1].ID==first then
+      for i=2,#list do
+        if list[i].ID~=first then
+          list[1],list[i]=list[i],list[1]
+          break
+        end
+      end
+    end
+    if list[1].ID~=first then changed=changed+#list end
+  end
+  mix(state.queue)
+  local related=(state.radio or state.wave_mode) and not state.playlist
+  if related then mix(state.related) end
+  if changed==0 then
+    if #state.queue==0 and (not related or #state.related==0) then
+      return status.." Очередь следующих треков пуста."
+    end
+    return status.." Для перемешивания нужно хотя бы два разных трека в очереди или волне."
+  end
+  if state.liked_follow then state.liked_follow.shuffle=true end
+  return "Перемешал следующие треки ("..changed.."). Текущий трек прежний."
+end
+
 function music(req)
   req = type(req) == "table" and req or {}
   local op = trim(req.op)
   local args = type(req.args) == "table" and req.args or {}
 
-  if op=="radio_resolve" then
+  if op=="queue_shuffle" then
+    return ok_reply(shuffle_upcoming())
+  elseif op=="radio_resolve" then
     local t=radio_find(args.query,false)
     return {value={station_id=t and t.id}}
   elseif op=="radio_status" then
@@ -3512,7 +3549,13 @@ local function make_tools()
   end
   add("ym_player","Плеер плагина Яндекс Музыки, очередь с позиции 1 или недавние треки на колонке. Включая прямой эфир плагина.",
     {view=enum("current","queue","history")},{"view"},function(a)
-      if a.view=="queue" then return list(build_snapshot().next) end
+      if a.view=="queue" then
+        local info=list(build_snapshot().next)
+        info.phase=state.phase
+        if is_active() then info.current=item(state.track) end
+        info.live=state.track.live_id~=nil
+        return info
+      end
       if a.view=="history" then
         if #state.accounts>1 then return "История общая для нескольких аккаунтов и скрыта." end
         return list(state.history)
@@ -3555,8 +3598,9 @@ local function make_tools()
       end
       return {items=arr(items)}
     end)
-  add("ym_queue","Изменить очередь плагина по просьбе пользователя. Из ym_player нужны позиция с 1 и id. Для переноса нужны также to и target (ID на позиции назначения).",
-    {action=enum("remove","move"),position=num,id=str,to=num,target=str},{"action","position","id"},function(a)
+  add("ym_queue","По просьбе перемешать или встряхнуть очередь вызови shuffle без позиции и ID. Для remove и move возьми position с 1 и id из ym_player. Для move нужны также to и target (ID на позиции назначения).",
+    {action=enum("remove","move","shuffle"),position=num,id=str,to=num,target=str},{"action"},function(a)
+      if a.action=="shuffle" then return shuffle_upcoming() end
       assert(a.action=="move" or a.action=="remove")
       local args={index=a.position-1,expected=digits(a.id)}
       if a.action=="move" then args.to=a.to-1;args.target=digits(a.target) end
