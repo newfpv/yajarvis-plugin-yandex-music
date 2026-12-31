@@ -2285,6 +2285,74 @@ local function parse_playlist_id(raw_id)
   return nil, nil
 end
 
+-- «Новогодние песни», «хиты 90-х», «музыка для тренировки» — это подборка, а не трек.
+-- Одиночные «песню», «трек», «альбом» остаются поиском трека/альбома.
+local COLLECTION_WORDS = {
+  ["песни"] = true, ["треки"] = true, ["хиты"] = true, ["мелодии"] = true,
+  ["композиции"] = true, ["саундтреки"] = true, ["подборка"] = true, ["подборку"] = true,
+  ["сборник"] = true, ["сборники"] = true, ["микс"] = true, ["новинки"] = true,
+  ["плейлист"] = true, ["плейлисты"] = true, ["музыка"] = true, ["музыку"] = true,
+}
+local SINGLE_TRACK_WORDS = {
+  ["песню"] = true, ["песня"] = true, ["трек"] = true, ["композицию"] = true, ["композиция"] = true,
+  ["исполнителя"] = true, ["исполнитель"] = true, ["группы"] = true, ["группу"] = true, ["группа"] = true,
+}
+
+local function collection_query(q)
+  local n = norm(q)
+  if n == "" then return false end
+  local words = {}
+  for w in n:gmatch("%S+") do words[#words + 1] = w end
+  local collection = false
+  for _, w in ipairs(words) do
+    if SINGLE_TRACK_WORDS[w] then return false end
+    if COLLECTION_WORDS[w] then collection = true end
+  end
+  if not collection then return false end
+  -- Само по себе «включи музыку» — не подборка (ядро превращает это в волну/лайки).
+  if #words == 1 and (words[1] == "музыка" or words[1] == "музыку") then return false end
+  return true
+end
+
+-- Убрать из запроса слова «песни/треки/хиты/подборка/музыка», чтобы поискать подборку по теме.
+local function collection_topic(q)
+  local n = norm(q)
+  local out = {}
+  for w in n:gmatch("%S+") do
+    if not COLLECTION_WORDS[w] and w ~= "включи" and w ~= "поставь" and w ~= "запусти"
+      and w ~= "сыграй" and w ~= "мне" and w ~= "пожалуйста" then
+      out[#out + 1] = w
+    end
+  end
+  return table.concat(out, " ")
+end
+
+local function play_search_playlist(q, shuffle, queue_only)
+  local queries = { trim(q) }
+  local topic = collection_topic(q)
+  if topic ~= "" and norm(topic) ~= norm(q) then queries[#queries + 1] = topic end
+  for _, query in ipairs(queries) do
+    local pls = api_search(query, 8, "playlist")
+    for _, pl in ipairs(pls) do
+      local owner, kind = parse_playlist_id(pl.ID)
+      if owner and kind then
+        local tracks = api_playlist_tracks(owner, kind)
+        if #tracks > 0 then
+          if shuffle then shuffle_list(tracks) end
+          if queue_only and is_active() then
+            for _, t in ipairs(tracks) do state.queue[#state.queue + 1] = t end
+            return { Title = "плейлист «" .. pl.Title .. "»", track = tracks[1], playlist = pl.Title, queued = true }
+          end
+          local first = begin_batch(tracks, false, "", true)
+          first.playlist = pl.Title
+          return first
+        end
+      end
+    end
+  end
+  return nil
+end
+
 -- «альбом Группа крови», «альбом группы Кино», «Кино альбом Группа крови» → что искать среди альбомов.
 -- «группы» остаётся: с ним поиск находит КИНО, а по одному «кино» — чужие синглы.
 -- nil — альбом не просили («песню из альбома …», «трек альбом»).
@@ -2835,6 +2903,13 @@ function music(req)
     local album = album_query(q)
     if album then
       return ok_reply(attach_account_meta(play_album(album, false), acc))
+    end
+    if collection_query(q) then
+      local shuffle = norm(q):find("перемеш", 1, true) ~= nil
+      local found = play_search_playlist(q, shuffle, false)
+      if found then
+        return ok_reply(attach_account_meta(found, acc))
+      end
     end
     local tracks = api_search(q, 1)
     if #tracks == 0 then
