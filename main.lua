@@ -874,7 +874,12 @@ local function extract_account_from_query(raw_q)
   return q, nil
 end
 
-local function resolve_playback_account(args, query_for_fallback)
+local family_question = "Чью волну включить? Повторите команду с профилем, например: включи мою волну для папы."
+local function ask_before_wave()
+  return (jarvis.settings or {}).ask_wave_profile == true and #state.accounts > 1
+end
+
+local function resolve_playback_account(args, query_for_fallback, personal)
   args = type(args) == "table" and args or {}
   local explicit = trim(args.account)
   if explicit ~= "" then
@@ -894,6 +899,7 @@ local function resolve_playback_account(args, query_for_fallback)
       return matched, trim(query_for_fallback)
     end
   end
+  if personal and ask_before_wave() then error(family_question, 0) end
   local def = default_account()
   if not def then
     error("Укажите OAuth-токен Яндекс Музыки в разделе «Подключения»")
@@ -4516,7 +4522,7 @@ function music(req)
       acc = find_account_by_id(args.id)
       if not acc then error("Аккаунт не найден") end
     else
-      acc = resolve_playback_account(args, "")
+      acc = resolve_playback_account(args, "", true)
     end
     activate_playback_account(acc)
     local tr = start_wave()
@@ -4538,7 +4544,8 @@ function music(req)
     res.message = "Включил Мою волну (" .. account_display_label(acc) .. "): " .. artist .. tr.Title
     return ok_reply(res)
   elseif op == "play" then
-    local acc, q = resolve_playback_account(args, trim(args.query))
+    local raw = trim(args.query)
+    local acc, q = resolve_playback_account(args, raw, is_wave_query(raw))
     activate_playback_account(acc)
     if is_wave_query(q) then
       local tr = start_wave()
@@ -5030,6 +5037,9 @@ function command(text, ctx)
   end
   if not target_acc and type(ctx) == "table" and type(ctx.speaker) == "table" then
     target_acc = find_account_by_speaker(ctx.speaker)
+  end
+  if not target_acc and act.kind == "wave" and ask_before_wave() then
+    return family_question
   end
   if not target_acc then
     target_acc = default_account()
