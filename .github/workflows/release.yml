@@ -11,6 +11,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Check skill permissions
+        run: jq -e '(.permissions | index("tools") != null and index("tools.skills") != null)' plugin.json
       - name: Version matches tag
         if: startsWith(github.ref, 'refs/tags/')
         run: test "v$(jq -r .version plugin.json)" = "$GITHUB_REF_NAME"
